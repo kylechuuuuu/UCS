@@ -1,0 +1,19 @@
+# python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# datasets and predictions
+datasets/
+results/
+results_weight20/
+
+# weights (download links in README)
+*.pth
+weight/models/sam/*
+!weight/models/sam/.gitkeep
+sam_pth/*
+!sam_pth/.gitkeep
+
+# logs
+*.log

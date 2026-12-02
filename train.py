@@ -4,6 +4,7 @@ import torch
 import argparse
 import os
 from torch import optim
+from torch.amp import autocast, GradScaler
 from torch.utils.data import DataLoader
 from DataLoader import TrainingDataset, stack_dict_batched
 from utils import FocalDiceloss_IoULoss, get_logger, generate_point, setting_prompt_none
@@ -19,18 +20,18 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work_dir", type=str, default="weight", help="work dir")
     parser.add_argument("--run_name", type=str, default="sam", help="run model name")
-    parser.add_argument("--epochs", type=int, default=20, help="number of epochs")
+    parser.add_argument("--epochs", type=int, default=30, help="number of epochs")
     parser.add_argument("--batch_size", type=int, default=1, help="train batch size")
     parser.add_argument("--image_size", type=int, default=1024, help="image_size")
     parser.add_argument("--mask_num", type=int, default=1, help="get mask number")
-    parser.add_argument("--data_path", type=str, default="/hy-tmp/UCS/datasets/uniformv6_data", help="train data path") 
+    parser.add_argument("--data_path", type=str, default="./datasets/uniformv4_data_demo", help="train data path") 
     parser.add_argument("--metrics", nargs='+', default=['iou', 'dice'], help="metrics")
     parser.add_argument('--device', type=str, default='cuda')
     parser.add_argument("--lr", type=float, default=1e-4, help="learning rate")
     parser.add_argument("--resume", type=str, default=None, help="load resume") 
     parser.add_argument("--model_type", type=str, default="vit_l", help="sam model_type")
     parser.add_argument("--sam_checkpoint", type=str, default="./sam_pth/sam_vit_l_0b3195.pth", help="sam checkpoint")
-    parser.add_argument("--iter_point", type=int, default=8, help="point iterations")
+    parser.add_argument("--iter_point", type=int, default=4, help="point iterations")
     parser.add_argument('--lr_scheduler', type=str, default=None, help='lr scheduler')
     parser.add_argument("--point_list", type=list, default=[1, 3, 5, 9], help="point_list")
     parser.add_argument("--multimask", type=bool, default=False, help="ouput multimask")
@@ -108,7 +109,7 @@ def prompt_and_decoder(args, batched_input, model, image_embeddings, decoder_ite
     return masks, low_res_masks, iou_predictions
 
 
-def train_one_epoch(args, model, optimizer, train_loader, epoch, criterion):
+def train_one_epoch(args, model, optimizer, train_loader, epoch, criterion, scaler):
     
     train_loader = tqdm(train_loader)
     train_losses = []
@@ -126,31 +127,19 @@ def train_one_epoch(args, model, optimizer, train_loader, epoch, criterion):
                 flag = "point"
 
             labels = batched_input["label"]
-            #-----------------------------------------------------------------------------------------------------------------
+                                                        
+            with autocast('cuda'):
+                image_embeddings, interm_embeddings = model.image_encoder(batched_input["image"])
                             
-            #image_embeddings = model.image_encoder(batched_input["image"])
-            image_embeddings,interm_embeddings = model.image_encoder(batched_input["image"])
-                            
-            #-----------------------------------------------------------------------------------------------------------------
-            batch, _, _, _ = image_embeddings.shape
-            image_embeddings_repeat = []
-            for i in range(batch):
-                image_embed = image_embeddings[i]
-                image_embed = image_embed.repeat(args.mask_num, 1, 1, 1)
-                image_embeddings_repeat.append(image_embed)
-            image_embeddings = torch.cat(image_embeddings_repeat, dim=0)
-            #-----------------------------------------------------------------------------------------------------------------
-            #masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings, decoder_iter = False)
-            masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings, decoder_iter = False,interm_embeddings=interm_embeddings)
-            #-----------------------------------------------------------------------------------------------------------------    
+            image_embeddings = image_embeddings.repeat_interleave(args.mask_num, dim=0)
+
+            masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings, decoder_iter = False, interm_embeddings=interm_embeddings)
+                                                               
             loss = criterion(masks, labels, iou_predictions)
             
-            #--------------------------------------------------------------------------------
-            loss.backward(retain_graph=False)
-            #loss.backward(retain_graph=True)
-            
-            #--------------------------------------------------------------------------------
-            optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
             optimizer.zero_grad()
 
             if int(batch+1) % 50 == 0:
@@ -160,32 +149,27 @@ def train_one_epoch(args, model, optimizer, train_loader, epoch, criterion):
             batched_input = generate_point(masks, labels, low_res_masks, batched_input, point_num)
             batched_input = to_device(batched_input, args.device)
      
-            image_embeddings = image_embeddings.detach().clone()
-            #-------------------------------------------------------------- #后面梯度反向两次，要隔离
-            for i in range(len(interm_embeddings)):
-                interm_embeddings[i] = interm_embeddings[i].detach().clone()
-            #-------------------------------------------------------------- 
+            image_embeddings = image_embeddings.detach()
+            interm_embeddings = [e.detach() for e in interm_embeddings]
 
             init_mask_num = np.random.randint(1, args.iter_point - 1)
             for iter in range(args.iter_point):  #args.iter_point:8
                 if iter == init_mask_num or iter == args.iter_point - 1:
                     batched_input = setting_prompt_none(batched_input)
 
-                #masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings, decoder_iter=True)
-                masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings, decoder_iter=True,interm_embeddings=interm_embeddings)
-                #--------------------------------------------------------------------------------------------------------                 
-                
+                masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings, decoder_iter=True, interm_embeddings=interm_embeddings)
+                                                                                                                                
                 loss = criterion(masks, labels, iou_predictions)
-                loss.backward(retain_graph=True)
-                    
-                optimizer.step()
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
                 optimizer.zero_grad()
               
                 if iter != args.iter_point - 1:
                     point_num = random.choice(args.point_list)
                     batched_input = generate_point(masks, labels, low_res_masks, batched_input, point_num)
                     batched_input = to_device(batched_input, args.device)
-           
+            
                 if int(batch+1) % 50 == 0:
                     if iter == init_mask_num or iter == args.iter_point - 1:
                         print(f'Epoch: {epoch+1}, Batch: {batch+1}, mask prompt: {SegMetrics(masks, labels, args.metrics)}')
@@ -216,12 +200,10 @@ def main(args):
         else:
             param.requires_grad = False
 
-    for n,value in model.named_parameters():
-        print(f"{n}:{value.requires_grad}")
-
     
-    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=args.lr)
     criterion = FocalDiceloss_IoULoss()
+    scaler = GradScaler('cuda')
 
     scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[5, 10], gamma = 0.5)
     print('*******Use MultiStepLR')
@@ -234,22 +216,21 @@ def main(args):
             print(f"*******load {args.resume}")
 
     train_dataset = TrainingDataset(args.data_path, image_size=args.image_size, mode='train', point_num=1, mask_num=args.mask_num, requires_name = False)
-    train_loader = DataLoader(train_dataset, batch_size = args.batch_size, shuffle=True, num_workers=4)
+    train_loader = DataLoader(train_dataset, batch_size = args.batch_size, shuffle=True, num_workers=4, pin_memory=True)
     print('*******Train data:', len(train_dataset))   
 
     loggers = get_logger(os.path.join(args.work_dir, "logs", f"{args.run_name}_{datetime.datetime.now().strftime('%Y%m%d-%H%M.log')}"))
 
-    best_loss = 1e10
-    best_metrics = -1e10
     l = len(train_loader)
+
+    os.makedirs(os.path.join(f"{args.work_dir}/models", args.run_name), exist_ok=True)
 
     for epoch in range(0, args.epochs):
         model.train()
         train_metrics = {}
         start = time.time()
-        os.makedirs(os.path.join(f"{args.work_dir}/models", args.run_name), exist_ok=True)
         
-        train_losses, train_iter_metrics = train_one_epoch(args, model, optimizer, train_loader, epoch, criterion)
+        train_losses, train_iter_metrics = train_one_epoch(args, model, optimizer, train_loader, epoch, criterion, scaler)
 
         scheduler.step()
 
@@ -260,12 +241,9 @@ def main(args):
         lr = scheduler.get_last_lr()[0] if args.lr_scheduler is not None else args.lr
         loggers.info(f"epoch: {epoch + 1}, lr: {lr}, Train loss: {average_loss:.4f}, metrics: {train_metrics}")
 
-        if float(train_metrics['dice'])>best_metrics:
-            best_metrics = float(train_metrics['dice'])
-            print (f'best_mestric:======{best_metrics}======')
-            save_path = os.path.join(args.work_dir, "models", args.run_name, f'{args.save_path_bmt}_{epoch}.pth')
-            state = {'model': model.float().state_dict(), 'optimizer': optimizer}
-            torch.save(state, save_path)
+        save_path = os.path.join(args.work_dir, "models", args.run_name, f'{args.save_path_bmt}_{epoch}.pth')
+        state = {'model': model.state_dict(), 'optimizer': optimizer}
+        torch.save(state, save_path)
 
         end = time.time()
         print("Run epoch time: %.2fs" % (end - start))

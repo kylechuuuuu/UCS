@@ -90,6 +90,28 @@ def rec(pr, gt, epsilon=1e-7, threshold = 0.5):
     return recall.cpu().numpy()
 
 
+def cldice(pr, gt, epsilon=1e-7, threshold=0.5):
+    from skimage.morphology import skeletonize
+    pr_, gt_ = _list_tensor(pr, gt)
+    pr_ = _threshold(pr_, threshold=threshold)
+    gt_ = _threshold(gt_, threshold=threshold)
+    batch_size = pr_.shape[0]
+    scores = []
+    for b in range(batch_size):
+        pr_np = pr_[b, 0].cpu().numpy().astype(np.uint8)
+        gt_np = gt_[b, 0].cpu().numpy().astype(np.uint8)
+        if pr_np.sum() == 0 or gt_np.sum() == 0:
+            scores.append(0.0)
+            continue
+        skel_pr = skeletonize(pr_np)
+        skel_gt = skeletonize(gt_np)
+        tprec = np.sum(skel_pr & gt_np) / (np.sum(skel_pr) + epsilon)
+        tsens = np.sum(skel_gt & pr_np) / (np.sum(skel_gt) + epsilon)
+        cl = 2 * tprec * tsens / (tprec + tsens + epsilon)
+        scores.append(cl)
+    return np.array(scores)
+
+
 def SegMetrics(pred, label, metrics):
     metric_list = []  
     if isinstance(metrics, str):
@@ -109,7 +131,8 @@ def SegMetrics(pred, label, metrics):
             metric_list.append(np.mean(pre(pred, label)))
         elif metric == 'rec':
             metric_list.append(np.mean(rec(pred, label)))
-            #pdb.set_trace()    
+        elif metric == 'cldice':
+            metric_list.append(np.mean(cldice(pred, label)))
         else:
             raise ValueError('metric %s not recognized' % metric)
     if pred is not None:

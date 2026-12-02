@@ -27,13 +27,13 @@ def parse_args():
     parser.add_argument("--batch_size", type=int, default=1, help="batch size")
     parser.add_argument("--image_size", type=int, default=1024, help="image_size")
     parser.add_argument('--device', type=str, default='cuda')
-    parser.add_argument("--data_path", type=str, default=r"/hy-tmp/UCS/TMM_datasets/wire", help="test data path")
+    parser.add_argument("--data_path", type=str, default=r"./datasets/wire", help="test data path")
     parser.add_argument("--metrics", nargs='+', default=['iou', 'dice','f1','pre','rec'], help="metrics")
     parser.add_argument("--model_type", type=str, default="vit_l", help="sam model_type")   
-    parser.add_argument("--sam_checkpoint", type=str, default=r'/hy-tmp/UCS/weight/models/sam/sam_l_1024_halfadap_pca_ldsbmt_5.pth', help="sam checkpoint")
+    parser.add_argument("--sam_checkpoint", type=str, default=r'./weight/models/sam/sam_l_1024_halfadap_pca_ldsbmt_20.pth', help="sam checkpoint")
     parser.add_argument("--boxes_prompt", type=bool, default=False, help="use boxes prompt")
-    parser.add_argument("--point_num", type=int, default=1, help="point num")
-    parser.add_argument("--iter_point", type=int, default=8, help="iter num")
+    parser.add_argument("--point_num", type=int, default=0, help="point num")
+    parser.add_argument("--iter_point", type=int, default=0, help="iter num")
     parser.add_argument("--multimask", type=bool, default=False, help="ouput multimask")
     parser.add_argument("--encoder_adapter", type=bool, default=True, help="use adapter")
     parser.add_argument("--prompt_path", type=str, default=None, help="fix prompt path")
@@ -145,8 +145,8 @@ def main(args):
 
     if args.resume is not None:
          with open(args.resume, "rb") as f:
-             checkpoint = torch.load(f)
-             model.load_state_dict(checkpoint['model'], weights_only=True)
+             checkpoint = torch.load(f, weights_only=False)
+             model.load_state_dict(checkpoint['model'])
              #optimizer.load_state_dict(checkpoint['optimizer'].state_dict())
              print(f"*******load {args.resume}")
         #checkpoint = torch.load(args.resume)
@@ -222,21 +222,16 @@ def main(args):
         else:
             save_path = os.path.join(f"{args.work_dir}", args.run_name, f"iter{args.iter_point if args.iter_point > 1 else args.point_num}_danet19_on_best")
             batched_input["boxes"] = None
-            point_coords, point_labels = [batched_input["point_coords"]], [batched_input["point_labels"]]
+            batched_input["point_coords"] = None
+            batched_input["point_labels"] = None
 
-            for iter in range(args.iter_point):
+            iter_num = max(args.iter_point, 1)
+            for iter in range(iter_num):
                 #-------------------------------------------------------------------------------------
                 #masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings)
                 masks, low_res_masks, iou_predictions = prompt_and_decoder(args, batched_input, model, image_embeddings, interm_embeddings)
                 #-------------------------------------------------------------------------------------
-                if iter != args.iter_point-1:
-                    batched_input = generate_point(masks, labels, low_res_masks, batched_input, args.point_num)
-                    batched_input = to_device(batched_input, args.device)
-                    point_coords.append(batched_input["point_coords"])
-                    point_labels.append(batched_input["point_labels"])
-                    batched_input["point_coords"] = torch.concat(point_coords,dim=1)
-                    batched_input["point_labels"] = torch.concat(point_labels, dim=1)
-            points_show = (torch.concat(point_coords, dim=1), torch.concat(point_labels, dim=1))
+            points_show = None
         #pdb.set_trace()
         masks, pad = postprocess_masks(low_res_masks, args.image_size, original_size)
         if args.save_pred:
